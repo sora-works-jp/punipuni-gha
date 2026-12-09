@@ -6,7 +6,7 @@ ARM ランナー上で試すための準備リポジトリ。
 > **置き場所について**: このリポジトリは、ユーザーの GitHub アカウントではなく、
 > 新規に作る Muse 専用のリサーチ用 GitHub アカウント配下に **公開リポジトリ** として
 > 作る前提です。本書ではアカウント名をプレースホルダで表記します:
-> `muse-research-kt04/punipuni-gha`
+> `sora-works-jp/punipuni-gha`
 > 実際のアカウント名が決まったら、この表記を置き換えてください。
 > APK 本体は著作物でありサイズも大きい（base 74MB + arm64 split 90MB）ため、
 > リポジトリには含めません（`.gitignore` 済み）。
@@ -48,7 +48,7 @@ ARM ランナーの前提条件を実測するだけのワークフロー。**�
 | `KVM_ACCESS=no` / `no-device` | ARM ランナーで KVM 不可。**この経路は終了**（Oracle 無料 ARM や実機など別経路に切り替える） |
 | KVM はあるが `BOOT_COMPLETED=no` | イメージ／エミュレータ側の問題。`emulator.log` で切り分けてから再試行を判断 |
 
-実行方法: リポジトリを `muse-research-kt04/punipuni-gha` として push 後、
+実行方法: リポジトリを `sora-works-jp/punipuni-gha` として push 後、
 GitHub の Actions タブ → **probe-arm-runner** → **Run workflow**。
 
 ### 2. `dynamic.yml`（本番・雛形）
@@ -98,7 +98,7 @@ GitHub の Actions タブ → **probe-arm-runner** → **Run workflow**。
 APKCombo が使えない場合の確実な方法。XAPK は git には入れず、Release に置く:
 
 1. 手元にある `punipuni_4.179.0.xapk`（SHA-256 照合済みのもの）を用意する
-2. `muse-research-kt04/punipuni-gha` の Releases でタグ `apk-4.179.0` の
+2. `sora-works-jp/punipuni-gha` の Releases でタグ `apk-4.179.0` の
    Release を作り、`punipuni_4.179.0.xapk` をアセットとして添付する
    （`gh release create apk-4.179.0 punipuni_4.179.0.xapk` でも可）
 3. `dynamic.yml` 実行時、入力 `xapk_source` に `release` を選ぶ
