@@ -81,6 +81,18 @@ jobs:
             sudo usermod -aG kvm "$USER" || echo "usermod: FAILED"
           } 2>&1 | tee -a results/probe-result.txt
 
+      - name: Try modprobe kvm (second run addition)
+        run: |
+          {
+            echo
+            echo "--- modprobe attempt ---"
+            systemd-detect-virt || true
+            ls /sys/module/ | grep -i kvm || echo "no kvm in /sys/module"
+            sudo modprobe kvm 2>&1 || echo "modprobe kvm: FAILED"
+            ls -l /dev/kvm || echo "/dev/kvm still NOT FOUND after modprobe"
+            lsmod | grep -i kvm || echo "lsmod: still no kvm"
+          } 2>&1 | tee -a results/probe-result.txt
+
       - name: Check /dev/kvm (after udev fix) and kvm-ok
         run: |
           {
