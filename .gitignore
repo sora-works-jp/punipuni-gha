@@ -1,0 +1,16 @@
+# APK / XAPK 本体はリポジトリに含めない（サイズ・著作物のため）
+*.apk
+*.xapk
+work/
+xapk_extracted/
+
+# 実行結果・キャプチャ（artifact で回収する。生ログを公開リポジトリに残さない）
+results/
+emulator.log
+emulator-boot.log
+frida-server*
+capture.jsonl
+
+# その他
+__pycache__/
+.DS_Store

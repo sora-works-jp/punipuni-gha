@@ -1,0 +1,209 @@
+# 本番用ワークフロー雛形（probe.yml 成功後に使う）
+#
+# 範囲: ARM ランナー上で arm64 エミュレータを起動し、ぷにぷに 4.179.0 を
+# インストール → 起動 → タイトル到達までを自動化し、その間の通信を
+# mitmproxy でキャプチャして artifact に残す。
+# 新規登録〜ステージ進行は UI 自動化が要るため自動化範囲外（README の手動フェーズ参照）。
+#
+# 前提: probe.yml で KVM_ACCESS=yes かつ BOOT_COMPLETED=yes が確認できていること。
+# 実行: Actions タブ → "dynamic-capture" → Run workflow
+name: dynamic-capture
+
+on:
+  workflow_dispatch:
+    inputs:
+      xapk_source:
+        description: "XAPK 取得元 (apkcombo / release)"
+        type: choice
+        options:
+          - apkcombo
+          - release
+        default: apkcombo
+      boot_timeout:
+        description: "エミュレータのブート待ち上限（秒）"
+        type: string
+        default: "600"
+
+permissions:
+  contents: read
+
+env:
+  AVD_NAME: puni_arm64
+  EMU_PORT: "5554"
+  SERIAL: emulator-5554
+  API_LEVEL: "34"
+  SYS_IMG: system-images;android-34;google_apis;arm64-v8a
+
+jobs:
+  capture:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Enable KVM group permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Cache AVD / SDK system image
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.android/avd
+            ${{ env.ANDROID_HOME }}/system-images
+          key: avd-arm64-api34-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install emulator and arm64 system image
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install \
+            "platform-tools" \
+            "emulator" \
+            "platforms;android-${API_LEVEL}" \
+            "${SYS_IMG}"
+
+      - name: Create AVD (if missing)
+        run: |
+          if [ ! -d "$HOME/.android/avd/${AVD_NAME}.avd" ]; then
+            echo no | avdmanager create avd \
+              --name "$AVD_NAME" \
+              --package "$SYS_IMG" \
+              --device "pixel_6" \
+              --force
+          fi
+          avdmanager list avd
+
+      - name: Download Punipuni XAPK
+        env:
+          XAPK_SOURCE: ${{ inputs.xapk_source }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          # APKCombo 経由を再現する。失敗時は release フォールバック（README 参照）:
+          #   XAPK_SOURCE=release scripts/download_xapk.sh work/punipuni_4.179.0.xapk
+          bash scripts/download_xapk.sh work/punipuni_4.179.0.xapk
+          ls -lh work/xapk_extracted/
+
+      - name: Install mitmproxy and Frida tools
+        run: |
+          python3 -m pip install --user mitmproxy frida-tools
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          mitmdump --version
+          frida --version
+
+      - name: Boot emulator
+        run: |
+          chmod +x scripts/boot_emulator.sh
+          bash scripts/boot_emulator.sh "$AVD_NAME" "$EMU_PORT" "${{ inputs.boot_timeout }}"
+
+      - name: Start mitmproxy and point emulator proxy at it
+        run: |
+          mkdir -p results
+          # ランナー上で mitmdump を起動（JSONL addon つき）
+          nohup mitmdump -s tools/mitm_jsonl.py \
+            --set jsonl_path=results/capture.jsonl \
+            --listen-host 0.0.0.0 --listen-port 8080 \
+            > results/mitmdump.log 2>&1 &
+          echo "mitmdump pid: $!"
+          sleep 3
+          # エミュレータからホストは 10.0.2.2
+          adb -s "$SERIAL" shell settings put global http_proxy 10.0.2.2:8080
+          # ユーザーCAとして mitmproxy CA を導入する。
+          # google_apis イメージは adb root 可能なので、可能ならシステムCAにも入れる
+          # （アプリ側の network_security_config / AppGuard によっては効かない。その場合は
+          #   SNI・接続先ホスト・平文通信だけでも capture.jsonl と logcat から追える）
+          adb -s "$SERIAL" root || true
+          sleep 2
+          adb -s "$SERIAL" wait-for-device || true
+          HASH="$(openssl x509 -inform PEM -subject_hash_old -in "$HOME/.mitmproxy/mitmproxy-ca-cert.pem" | head -1)"
+          openssl x509 -inform PEM -in "$HOME/.mitmproxy/mitmproxy-ca-cert.pem" -out "results/${HASH}.0" || true
+          adb -s "$SERIAL" push "results/${HASH}.0" /sdcard/ || true
+          adb -s "$SERIAL" shell "su 0 cp /sdcard/${HASH}.0 /system/etc/security/cacerts/${HASH}.0 && su 0 chmod 644 /system/etc/security/cacerts/${HASH}.0" \
+            || echo "system CA install failed (continuing; capture may be TLS-metadata only)"
+
+      - name: Install Punipuni (install-multiple)
+        run: |
+          adb -s "$SERIAL" install-multiple -r \
+            work/xapk_extracted/com.Level5.YWP.apk \
+            work/xapk_extracted/config.arm64_v8a.apk \
+            work/xapk_extracted/config.en.apk \
+            work/xapk_extracted/config.hdpi.apk
+          adb -s "$SERIAL" shell pm list packages | grep -i level5
+
+      - name: Launch app and collect logcat / screenshot
+        run: |
+          mkdir -p results
+          adb -s "$SERIAL" logcat -c || true
+          # メイン Activity は静的解析で判明した com.example.sgf.MainActivity
+          adb -s "$SERIAL" shell am start -n com.Level5.YWP/com.example.sgf.MainActivity || \
+            adb -s "$SERIAL" shell monkey -p com.Level5.YWP -c android.intent.category.LAUNCHER 1
+          # タイトル到達＋リソースDLの猶予。間隔を空けてスクリーンショットを3枚取る
+          sleep 30
+          adb -s "$SERIAL" shell screencap -p /sdcard/shot_30s.png || true
+          adb -s "$SERIAL" pull /sdcard/shot_30s.png results/shot_30s.png || true
+          sleep 60
+          adb -s "$SERIAL" shell screencap -p /sdcard/shot_90s.png || true
+          adb -s "$SERIAL" pull /sdcard/shot_90s.png results/shot_90s.png || true
+          sleep 120
+          adb -s "$SERIAL" shell screencap -p /sdcard/shot_210s.png || true
+          adb -s "$SERIAL" pull /sdcard/shot_210s.png results/shot_210s.png || true
+          adb -s "$SERIAL" shell pidof com.Level5.YWP || echo "app process not running"
+          adb -s "$SERIAL" shell dumpsys activity activities | grep -A2 -i "level5\|sgf" | head -40 || true
+          adb -s "$SERIAL" logcat -d > results/logcat.txt || true
+
+      - name: Check Frida feasibility
+        run: |
+          mkdir -p results
+          {
+            echo "--- frida-server push/run check ---"
+            FRIDA_VER="$(frida --version)"
+            echo "frida-tools version: $FRIDA_VER"
+            curl -sL -o frida-server.xz \
+              "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-server-${FRIDA_VER}-android-arm64.xz"
+            unxz -f frida-server.xz
+            adb -s "$SERIAL" push frida-server /data/local/tmp/frida-server || echo "push failed"
+            adb -s "$SERIAL" shell "chmod 755 /data/local/tmp/frida-server" || true
+            # root が取れるイメージでのみ起動できる。失敗してもジョブは継続する
+            adb -s "$SERIAL" shell "su 0 /data/local/tmp/frida-server -D" || \
+              adb -s "$SERIAL" shell "/data/local/tmp/frida-server -D" || \
+              echo "frida-server start failed (root required?)"
+            sleep 3
+            frida-ps -D "$SERIAL" || echo "frida-ps failed"
+            frida-ps -D "$SERIAL" | grep -i level5 || echo "app not visible to frida (yet)"
+          } 2>&1 | tee results/frida-check.txt
+
+      - name: Stop emulator and mitmproxy
+        if: always()
+        run: |
+          adb -s "$SERIAL" shell settings put global http_proxy :0 || true
+          adb -s "$SERIAL" emu kill || true
+          pkill -f mitmdump || true
+          sleep 2
+          ls -lh results/ || true
+          wc -l results/capture.jsonl 2>/dev/null || echo "no capture.jsonl"
+          tail -20 results/mitmdump.log 2>/dev/null || true
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dynamic-capture-results
+          path: |
+            results/
+            emulator-boot.log
+          if-no-files-found: warn
+          retention-days: 14

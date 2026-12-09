@@ -1,0 +1,208 @@
+# プローブ用ワークフロー（最優先・成否の分かれ目）
+#
+# 目的: GitHub Actions の ARM ランナー (ubuntu-24.04-arm) 上で
+#   1. /dev/kvm が使えるか（arm64 エミュレータのハードウェア加速の前提）
+#   2. sdkmanager で arm64-v8a システムイメージが取得できるか
+#   3. AVD がヘッドレスでブート完了 (sys.boot_completed=1) するか
+# を実測する。1 がダメならこの経路（GHA で arm64 エミュレータ）は終了。
+#
+# 実行: Actions タブ → "probe-arm-runner" → Run workflow (workflow_dispatch)
+name: probe-arm-runner
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Init result file
+        run: |
+          mkdir -p results
+          {
+            echo "=== punipuni GHA probe ==="
+            echo "date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner: ${RUNNER_NAME:-unknown} / ${RUNNER_OS:-} / ${RUNNER_ARCH:-}"
+          } | tee results/probe-result.txt
+
+      - name: Host and architecture
+        run: |
+          {
+            echo
+            echo "--- uname / arch ---"
+            uname -a
+            echo "arch: $(uname -m)"
+            echo "dpkg arch: $(dpkg --print-architecture)"
+            echo
+            echo "--- cpu ---"
+            nproc
+            grep -m1 "model name" /proc/cpuinfo || true
+            grep -m1 "Features" /proc/cpuinfo || true
+            echo
+            echo "--- memory / disk ---"
+            free -h
+            df -h / "$HOME" | tail -n +2
+          } 2>&1 | tee -a results/probe-result.txt
+
+      - name: Check /dev/kvm (before udev fix)
+        run: |
+          {
+            echo
+            echo "--- /dev/kvm BEFORE udev fix ---"
+            ls -l /dev/kvm || echo "/dev/kvm: NOT FOUND"
+            if [ -e /dev/kvm ]; then
+              [ -r /dev/kvm ] && echo "readable: yes" || echo "readable: no"
+              [ -w /dev/kvm ] && echo "writable: yes" || echo "writable: no"
+              id
+              groups
+            fi
+            lsmod | grep -i kvm || echo "lsmod: no kvm module listed"
+            grep -E -c "kvm" /proc/misc || true
+          } 2>&1 | tee -a results/probe-result.txt
+
+      - name: Enable KVM group permissions (udev, known x86-runner procedure)
+        run: |
+          # ReactiveCircus/android-emulator-runner 等で知られる x86 ランナー向け手順。
+          # ARM ランナーでも効くかどうか自体が確認対象なので、失敗してもジョブは止めない。
+          {
+            echo
+            echo "--- enable KVM udev rule ---"
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm4all.rules || echo "tee rules: FAILED"
+            sudo udevadm control --reload-rules || echo "udevadm reload: FAILED"
+            sudo udevadm trigger --name-match=kvm || echo "udevadm trigger: FAILED"
+            sudo usermod -aG kvm "$USER" || echo "usermod: FAILED"
+          } 2>&1 | tee -a results/probe-result.txt
+
+      - name: Check /dev/kvm (after udev fix) and kvm-ok
+        run: |
+          {
+            echo
+            echo "--- /dev/kvm AFTER udev fix ---"
+            ls -l /dev/kvm || echo "/dev/kvm: NOT FOUND"
+            KVM_OK="unknown"
+            if [ -e /dev/kvm ]; then
+              [ -r /dev/kvm ] && echo "readable: yes" || echo "readable: no"
+              [ -w /dev/kvm ] && echo "writable: yes" || echo "writable: no"
+              if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then KVM_OK="yes"; else KVM_OK="no"; fi
+            else
+              KVM_OK="no-device"
+            fi
+            echo "KVM_ACCESS=$KVM_OK"
+            echo
+            echo "--- kvm-ok (cpu-checker) ---"
+            # ARM では cpu-checker / kvm-ok が使えない場合がある。その場合は上記アクセス可否で判定する。
+            sudo apt-get update -qq && sudo apt-get install -y -qq cpu-checker qemu-utils \
+              || echo "apt install cpu-checker: FAILED (continuing)"
+            command -v kvm-ok >/dev/null && kvm-ok || echo "kvm-ok: not available or reported NG"
+            command -v qemu-system-aarch64 >/dev/null \
+              && qemu-system-aarch64 -accel help 2>&1 | head -20 || true
+          } 2>&1 | tee -a results/probe-result.txt
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install emulator and arm64 system image
+        run: |
+          {
+            echo
+            echo "--- sdkmanager install (arm64 image on arm64 runner is itself a probe point) ---"
+            echo "ANDROID_HOME=$ANDROID_HOME"
+            echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+            sdkmanager --version
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+            sdkmanager --install \
+              "platform-tools" \
+              "emulator" \
+              "platforms;android-34" \
+              "system-images;android-34;google_apis;arm64-v8a"
+            echo "sdkmanager install exit: $?"
+            echo
+            echo "--- installed packages ---"
+            sdkmanager --list_installed
+            ls "$ANDROID_HOME/system-images/android-34/google_apis/arm64-v8a/" || true
+            ls "$ANDROID_HOME/emulator/" | head || true
+            "$ANDROID_HOME/emulator/emulator" -version || true
+          } 2>&1 | tee -a results/probe-result.txt
+
+      - name: Create AVD
+        run: |
+          {
+            echo
+            echo "--- avdmanager create ---"
+            echo no | avdmanager create avd \
+              --name puni_probe \
+              --package "system-images;android-34;google_apis;arm64-v8a" \
+              --device "pixel_6" \
+              --force
+            avdmanager list avd
+          } 2>&1 | tee -a results/probe-result.txt
+
+      - name: Boot emulator and wait for boot_completed
+        run: |
+          {
+            echo
+            echo "--- emulator boot (timeout 600s) ---"
+            EMU="$ANDROID_HOME/emulator/emulator"
+            # KVM が使えない場合は -accel off でも一応試すが、その結果は参考値として記録する。
+            ACCEL="on"
+            grep -q "KVM_ACCESS=yes" results/probe-result.txt || ACCEL="off"
+            echo "accel: $ACCEL"
+            nohup "$EMU" -avd puni_probe -port 5554 \
+              -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim \
+              -no-snapshot -no-metrics -memory 2048 -cores 2 \
+              -accel "$ACCEL" \
+              > emulator.log 2>&1 &
+            echo "emulator pid: $!"
+            "$ANDROID_HOME/platform-tools/adb" wait-for-device || true
+            BOOT_OK="no"
+            for i in $(seq 1 60); do
+              VAL="$("$ANDROID_HOME/platform-tools/adb" -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+              echo "poll $i: sys.boot_completed=$VAL"
+              if [ "$VAL" = "1" ]; then BOOT_OK="yes"; break; fi
+              sleep 10
+            done
+            echo "BOOT_COMPLETED=$BOOT_OK"
+            if [ "$BOOT_OK" = "yes" ]; then
+              "$ANDROID_HOME/platform-tools/adb" -s emulator-5554 shell getprop ro.build.version.release || true
+              "$ANDROID_HOME/platform-tools/adb" -s emulator-5554 shell getprop ro.product.cpu.abi || true
+            fi
+            tail -50 emulator.log || true
+            "$ANDROID_HOME/platform-tools/adb" -s emulator-5554 emu kill || true
+          } 2>&1 | tee -a results/probe-result.txt
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            echo
+            echo "=== SUMMARY ==="
+            grep -E "KVM_ACCESS=|BOOT_COMPLETED=" results/probe-result.txt || echo "markers missing (earlier step failed)"
+            echo "判定:"
+            echo "  KVM_ACCESS=yes かつ BOOT_COMPLETED=yes -> この経路は成立。dynamic.yml へ進める"
+            echo "  KVM_ACCESS=no/no-device -> ARMランナーでKVM不可。この経路は終了"
+            echo "  KVMはあるが BOOT_COMPLETED=no -> イメージ/エミュレータ側の問題。ログで切り分け"
+          } 2>&1 | tee -a results/probe-result.txt
+          cp emulator.log results/emulator.log 2>/dev/null || true
+
+      - name: Upload probe result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-result
+          path: results/
+          if-no-files-found: warn
+          retention-days: 14
