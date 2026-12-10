@@ -1,0 +1,298 @@
+# 本番確認用ワークフロー（x86_64 ランナー経路・長時間観察版）
+#
+# probe-x86.yml（run 48501369802）の実測で:
+#   KVM_ACCESS=yes / BOOT_COMPLETED=yes / INSTALL_OK=yes / 起動自体も成功し
+#   スプラッシュ描画と実サーバー (211.110.8.206:443) への HTTPS 接続まで確認。
+#   ただし約60秒で「Timed out while trying to bind」の ANR になり、
+#   タイトル画面には未到達だった（初回プロセスは SIGILL で死亡、2代目が ANR）。
+#
+# このワークフローは同じ経路で:
+#   - 起動後 600 秒まで観察し、ANR ダイアログが出たら「Wait」を押して継続させる
+#   - プロセスが死んだら最大2回まで再起動する
+#   - 途中経過のスクリーンショット（60秒間隔）と画面変化の有無を記録する
+#   - 詰まった場合は debuggerd でメインスレッドのスタックと /data/anr を回収する
+# タイトル画面到達がゴール。到達可否は artifact のスクリーンショットで目視判定する。
+#
+# 実行: Actions タブ → "dynamic-x86-capture" → Run workflow (workflow_dispatch)
+name: dynamic-x86-capture
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AVD_NAME: puni_x86
+  EMU_PORT: "5554"
+  SERIAL: emulator-5554
+  API_LEVEL: "34"
+  SYS_IMG: system-images;android-34;google_apis;x86_64
+  RESULT: results/probe-x86-result.txt
+
+jobs:
+  dynamic-x86:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Init result file
+        run: |
+          mkdir -p results
+          echo "ANDROID_AVD_HOME=$HOME/.android/avd" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.android/avd"
+          {
+            echo "=== punipuni GHA dynamic-x86 (long observation) ==="
+            echo "date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner: ${RUNNER_NAME:-unknown} / ${RUNNER_OS:-} / ${RUNNER_ARCH:-}"
+          } | tee "$RESULT"
+
+      - name: Check /dev/kvm and apply udev fix
+        run: |
+          {
+            echo "--- /dev/kvm ---"
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            ls -l /dev/kvm
+            KVM_OK="no"
+            if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then KVM_OK="yes"; fi
+            echo "KVM_ACCESS=$KVM_OK"
+            echo "KVM_OK=$KVM_OK" >> "$GITHUB_ENV"
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Set up JDK 17
+        if: env.KVM_OK == 'yes'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        if: env.KVM_OK == 'yes'
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install emulator and x86_64 system image
+        if: env.KVM_OK == 'yes'
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install \
+            "platform-tools" \
+            "emulator" \
+            "platforms;android-${API_LEVEL}" \
+            "${SYS_IMG}"
+          "$ANDROID_HOME/emulator/emulator" -version | head -2
+
+      - name: Create AVD
+        if: env.KVM_OK == 'yes'
+        run: |
+          echo no | avdmanager create avd \
+            --name "$AVD_NAME" \
+            --package "$SYS_IMG" \
+            --device "pixel_6" \
+            --force
+          avdmanager list avd | head -12
+
+      - name: Download Punipuni XAPK (from Release)
+        if: env.KVM_OK == 'yes'
+        env:
+          XAPK_SOURCE: release
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          bash scripts/download_xapk.sh work/punipuni_4.179.0.xapk 2>&1 | tee -a "$RESULT"
+
+      - name: Boot emulator (KVM) and wait for boot_completed
+        if: env.KVM_OK == 'yes'
+        timeout-minutes: 20
+        run: |
+          {
+            echo "--- emulator boot (KVM) ---"
+            EMU="$ANDROID_HOME/emulator/emulator"
+            ADB="$ANDROID_HOME/platform-tools/adb"
+            "$EMU" -accel-check || true
+            nohup "$EMU" -avd "$AVD_NAME" -port "$EMU_PORT" \
+              -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim \
+              -no-snapshot -no-metrics -memory 4096 -cores 4 \
+              -accel on \
+              > emulator.log 2>&1 &
+            EMU_PID=$!
+            echo "emulator pid: $EMU_PID"
+            timeout 180 "$ADB" wait-for-device || echo "wait-for-device: timeout/failed"
+            BOOT_OK="no"
+            for i in $(seq 1 60); do
+              if ! kill -0 "$EMU_PID" 2>/dev/null; then
+                echo "emulator process died during boot"
+                tail -30 emulator.log || true
+                break
+              fi
+              VAL="$(timeout 15 "$ADB" -s "$SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+              echo "poll $i: sys.boot_completed=$VAL"
+              if [ "$VAL" = "1" ]; then BOOT_OK="yes"; break; fi
+              sleep 10
+            done
+            echo "BOOT_COMPLETED=$BOOT_OK"
+            echo "BOOT_OK=$BOOT_OK" >> "$GITHUB_ENV"
+            if [ "$BOOT_OK" = "yes" ]; then
+              echo "abi: $($ADB -s "$SERIAL" shell getprop ro.product.cpu.abi | tr -d '\r')"
+              echo "abilist: $($ADB -s "$SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\r')"
+              echo "native.bridge: $($ADB -s "$SERIAL" shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')"
+              # ANR traces 回収のため root を取っておく（google_apis は可）
+              "$ADB" -s "$SERIAL" root || true
+              sleep 2
+              timeout 60 "$ADB" -s "$SERIAL" wait-for-device || true
+            fi
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Install Punipuni (install-multiple)
+        if: env.BOOT_OK == 'yes'
+        run: |
+          {
+            echo "--- adb install-multiple ---"
+            ADB="$ANDROID_HOME/platform-tools/adb"
+            set +e
+            "$ADB" -s "$SERIAL" install-multiple -r \
+              work/xapk_extracted/com.Level5.YWP.apk \
+              work/xapk_extracted/config.arm64_v8a.apk \
+              work/xapk_extracted/config.en.apk \
+              work/xapk_extracted/config.hdpi.apk 2>&1
+            RC=$?
+            set -e
+            echo "install-multiple exit: $RC"
+            if [ "$RC" = "0" ]; then
+              echo "INSTALL_OK=yes"; echo "INSTALL_OK=yes" >> "$GITHUB_ENV"
+            else
+              echo "INSTALL_OK=no"; echo "INSTALL_OK=no" >> "$GITHUB_ENV"
+            fi
+            "$ADB" -s "$SERIAL" shell dumpsys package com.Level5.YWP 2>/dev/null \
+              | grep -E "primaryCpuAbi|secondaryCpuAbi|versionName" | head -4 || true
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Launch app and observe up to 600s (ANR Wait / relaunch / stacks)
+        if: env.INSTALL_OK == 'yes'
+        timeout-minutes: 30
+        run: |
+          {
+            echo "--- launch + long observation ---"
+            ADB="$ANDROID_HOME/platform-tools/adb"
+            set +e
+            "$ADB" -s "$SERIAL" logcat -c
+            nohup "$ADB" -s "$SERIAL" logcat -v time > results/logcat.txt 2>&1 &
+            launch_app() {
+              "$ADB" -s "$SERIAL" shell am start -n com.Level5.YWP/com.example.sgf.MainActivity 2>&1
+              sleep 10
+              if ! "$ADB" -s "$SERIAL" shell pidof com.Level5.YWP >/dev/null 2>&1; then
+                echo "no process after am start; monkey fallback"
+                "$ADB" -s "$SERIAL" shell monkey -p com.Level5.YWP -c android.intent.category.LAUNCHER 1 2>&1 | tail -1
+                sleep 5
+              fi
+            }
+            launch_app
+            RELAUNCHES=0
+            PREV_MD5=""
+            CHANGED="no"
+            ELAPSED=0
+            while [ "$ELAPSED" -lt 600 ]; do
+              sleep 30
+              ELAPSED=$((ELAPSED + 30))
+              PID="$("$ADB" -s "$SERIAL" shell pidof com.Level5.YWP 2>/dev/null | tr -d '\r')"
+              if [ -z "$PID" ]; then
+                echo "t=${ELAPSED}s: process NOT running (relaunches so far: $RELAUNCHES)"
+                if [ "$RELAUNCHES" -lt 2 ]; then
+                  RELAUNCHES=$((RELAUNCHES + 1))
+                  echo "relaunch #$RELAUNCHES"
+                  launch_app
+                fi
+                continue
+              fi
+              # ANR ダイアログが出ていたら「Wait」をタップして継続させる
+              ANR_WIN="$("$ADB" -s "$SERIAL" shell dumpsys window windows 2>/dev/null | grep -c 'Application Not Responding')"
+              if [ "${ANR_WIN:-0}" != "0" ]; then
+                echo "t=${ELAPSED}s: ANR dialog present -> tap Wait"
+                "$ADB" -s "$SERIAL" shell input tap 540 1368
+                sleep 2
+              fi
+              # 60秒ごとにスクリーンショット＋画面変化チェック
+              if [ $((ELAPSED % 60)) -eq 0 ]; then
+                "$ADB" -s "$SERIAL" shell screencap -p "/sdcard/obs_${ELAPSED}s.png" >/dev/null 2>&1
+                "$ADB" -s "$SERIAL" pull "/sdcard/obs_${ELAPSED}s.png" "results/obs_${ELAPSED}s.png" >/dev/null 2>&1
+                MD5="$(md5sum "results/obs_${ELAPSED}s.png" 2>/dev/null | awk '{print $1}')"
+                echo "t=${ELAPSED}s pid=$PID screenshot md5=$MD5"
+                if [ -n "$PREV_MD5" ] && [ "$MD5" != "$PREV_MD5" ]; then CHANGED="yes"; fi
+                PREV_MD5="$MD5"
+              else
+                echo "t=${ELAPSED}s pid=$PID alive"
+              fi
+              # 240秒時点でまだ画面が変わっていなければスタックを取る
+              if [ "$ELAPSED" = "240" ]; then
+                echo "--- debuggerd (main thread stack at t=240s) ---"
+                timeout 60 "$ADB" -s "$SERIAL" shell debuggerd "$PID" 2>/dev/null | head -120
+                echo "--- /data/anr listing ---"
+                "$ADB" -s "$SERIAL" shell ls -la /data/anr/ 2>/dev/null | head
+              fi
+            done
+            PID="$("$ADB" -s "$SERIAL" shell pidof com.Level5.YWP 2>/dev/null | tr -d '\r')"
+            if [ -n "$PID" ]; then
+              echo "APP_RUNNING=yes (pid $PID)"
+              echo "APP_RUNNING=yes" >> "$GITHUB_ENV"
+            else
+              echo "APP_RUNNING=no"
+              echo "APP_RUNNING=no" >> "$GITHUB_ENV"
+            fi
+            echo "SCREEN_CHANGED=$CHANGED"
+            echo "RELAUNCHES=$RELAUNCHES"
+            echo
+            echo "--- final network snapshot ---"
+            "$ADB" -s "$SERIAL" shell ss -tnp 2>/dev/null | grep -i level5 || echo "no level5 sockets at end"
+            echo
+            echo "--- pull ANR traces ---"
+            "$ADB" -s "$SERIAL" pull /data/anr results/anr_traces 2>&1 | tail -2 || echo "no /data/anr to pull"
+            set -e
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Extract host hints from logcat
+        if: always()
+        run: |
+          {
+            echo
+            echo "--- host hints in logcat (best effort) ---"
+            if [ -f results/logcat.txt ]; then
+              echo "[urls/domains in logcat]"
+              grep -oiE 'https?://[a-zA-Z0-9._-]+' results/logcat.txt | sort -u | head -40 || true
+              echo "[fatal / ANR / bridge lines]"
+              grep -nE 'FATAL EXCEPTION|Fatal signal|ANR in|native bridge|ndk_translation' results/logcat.txt | head -30 || true
+            else
+              echo "no logcat.txt (launch step not reached)"
+            fi
+          } 2>&1 | tee -a "$RESULT" || true
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            echo
+            echo "=== SUMMARY (dynamic-x86) ==="
+            grep -E "KVM_ACCESS=|BOOT_COMPLETED=|INSTALL_OK=|APP_RUNNING=|SCREEN_CHANGED=|RELAUNCHES=" "$RESULT" || echo "markers missing"
+          } 2>&1 | tee -a "$RESULT"
+          cp emulator.log results/emulator.log 2>/dev/null || true
+          ls -lh results/ || true
+
+      - name: Stop emulator
+        if: always()
+        run: |
+          "$ANDROID_HOME/platform-tools/adb" -s "$SERIAL" emu kill || true
+          pkill -f logcat || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dynamic-x86-result
+          path: results/
+          if-no-files-found: warn
+          retention-days: 14
