@@ -1,0 +1,309 @@
+# プローブ用ワークフロー（x86_64 ランナー経路）
+#
+# 目的: GitHub Actions の標準 x86_64 ランナー (ubuntu-24.04) 上で
+#   1. /dev/kvm が使えるか（x86 ランナーは KVM 利用可で知られる）
+#   2. API 34 google_apis x86_64 イメージが KVM 加速でブート完了するか
+#   3. そのイメージ内蔵の ARM→x86 翻訳 (libndk_translation) で、
+#      arm64 専用アプリ ぷにぷに (com.Level5.YWP 4.179.0) が
+#      インストール・起動できるか（タイトル画面到達がゴール）
+# を一気通貫で実測する。ARM ランナー経路は /dev/kvm 不在で終了済み
+# （PROBE_RESULT.md 参照）。ローカル VM も KVM/binder 不在で不可だった。
+#
+# 実行: Actions タブ → "probe-x86-runner" → Run workflow (workflow_dispatch)
+name: probe-x86-runner
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AVD_NAME: puni_x86
+  EMU_PORT: "5554"
+  SERIAL: emulator-5554
+  API_LEVEL: "34"
+  SYS_IMG: system-images;android-34;google_apis;x86_64
+  RESULT: results/probe-x86-result.txt
+
+jobs:
+  probe-x86:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Init result file
+        run: |
+          mkdir -p results
+          {
+            echo "=== punipuni GHA probe (x86_64 runner) ==="
+            echo "date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner: ${RUNNER_NAME:-unknown} / ${RUNNER_OS:-} / ${RUNNER_ARCH:-}"
+          } | tee "$RESULT"
+
+      - name: Host and architecture
+        run: |
+          {
+            echo
+            echo "--- uname / arch ---"
+            uname -a
+            echo "arch: $(uname -m)"
+            echo
+            echo "--- cpu ---"
+            nproc
+            grep -m1 "model name" /proc/cpuinfo || true
+            grep -o -m1 'vmx\|svm' /proc/cpuinfo | head -1 || echo "no vmx/svm flag visible"
+            echo
+            echo "--- memory / disk ---"
+            free -h
+            df -h / "$HOME" | tail -n +2
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Check /dev/kvm and apply udev fix
+        run: |
+          {
+            echo
+            echo "--- /dev/kvm BEFORE udev fix ---"
+            ls -l /dev/kvm || echo "/dev/kvm: NOT FOUND"
+            echo
+            echo "--- enable KVM udev rule (known x86-runner procedure) ---"
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm4all.rules || echo "tee rules: FAILED"
+            sudo udevadm control --reload-rules || echo "udevadm reload: FAILED"
+            sudo udevadm trigger --name-match=kvm || echo "udevadm trigger: FAILED"
+            sudo usermod -aG kvm "$USER" || echo "usermod: FAILED"
+            echo
+            echo "--- /dev/kvm AFTER udev fix ---"
+            ls -l /dev/kvm || echo "/dev/kvm: NOT FOUND"
+            KVM_OK="no-device"
+            if [ -e /dev/kvm ]; then
+              [ -r /dev/kvm ] && echo "readable: yes" || echo "readable: no"
+              [ -w /dev/kvm ] && echo "writable: yes" || echo "writable: no"
+              if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then KVM_OK="yes"; else KVM_OK="no"; fi
+            fi
+            echo "KVM_ACCESS=$KVM_OK"
+            echo "KVM_OK=$KVM_OK" >> "$GITHUB_ENV"
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Set up JDK 17
+        if: env.KVM_OK == 'yes'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        if: env.KVM_OK == 'yes'
+        uses: android-actions/setup-android@v3
+
+      - name: Install emulator and x86_64 system image
+        if: env.KVM_OK == 'yes'
+        run: |
+          {
+            echo
+            echo "--- sdkmanager install (x86_64 google_apis image) ---"
+            echo "ANDROID_HOME=$ANDROID_HOME"
+            sdkmanager --version
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+            sdkmanager --install \
+              "platform-tools" \
+              "emulator" \
+              "platforms;android-${API_LEVEL}" \
+              "${SYS_IMG}"
+            echo "sdkmanager install exit: $?"
+            echo
+            echo "--- installed packages ---"
+            sdkmanager --list_installed
+            ls "$ANDROID_HOME/system-images/android-34/google_apis/x86_64/" || true
+            "$ANDROID_HOME/emulator/emulator" -version || true
+            # 翻訳層 (libndk_translation) がイメージに含まれるかの事前手がかり
+            ls "$ANDROID_HOME/system-images/android-34/google_apis/x86_64/" | grep -i trans || true
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Create AVD
+        if: env.KVM_OK == 'yes'
+        run: |
+          {
+            echo
+            echo "--- avdmanager create ---"
+            echo no | avdmanager create avd \
+              --name "$AVD_NAME" \
+              --package "$SYS_IMG" \
+              --device "pixel_6" \
+              --force
+            avdmanager list avd
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Download Punipuni XAPK (from Release)
+        if: env.KVM_OK == 'yes'
+        env:
+          XAPK_SOURCE: release
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          bash scripts/download_xapk.sh work/punipuni_4.179.0.xapk 2>&1 | tee -a "$RESULT"
+          ls -lh work/xapk_extracted/
+
+      - name: Boot emulator (KVM) and wait for boot_completed
+        if: env.KVM_OK == 'yes'
+        run: |
+          {
+            echo
+            echo "--- emulator boot (KVM, timeout 600s) ---"
+            EMU="$ANDROID_HOME/emulator/emulator"
+            nohup "$EMU" -avd "$AVD_NAME" -port "$EMU_PORT" \
+              -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim \
+              -no-snapshot -no-metrics -memory 3072 -cores 4 \
+              -accel on \
+              > emulator.log 2>&1 &
+            echo "emulator pid: $!"
+            "$ANDROID_HOME/platform-tools/adb" wait-for-device || true
+            BOOT_OK="no"
+            for i in $(seq 1 60); do
+              VAL="$("$ANDROID_HOME/platform-tools/adb" -s "$SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+              echo "poll $i: sys.boot_completed=$VAL"
+              if [ "$VAL" = "1" ]; then BOOT_OK="yes"; break; fi
+              sleep 10
+            done
+            echo "BOOT_COMPLETED=$BOOT_OK"
+            echo "BOOT_OK=$BOOT_OK" >> "$GITHUB_ENV"
+            if [ "$BOOT_OK" = "yes" ]; then
+              ADB="$ANDROID_HOME/platform-tools/adb"
+              echo "release: $($ADB -s "$SERIAL" shell getprop ro.build.version.release | tr -d '\r')"
+              echo "abi: $($ADB -s "$SERIAL" shell getprop ro.product.cpu.abi | tr -d '\r')"
+              echo "abilist: $($ADB -s "$SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\r')"
+              echo "native.bridge: $($ADB -s "$SERIAL" shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')"
+              echo "enable.native.bridge.exec: $($ADB -s "$SERIAL" shell getprop ro.enable.native.bridge.exec | tr -d '\r')"
+            fi
+            tail -30 emulator.log || true
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Install Punipuni (install-multiple)
+        if: env.BOOT_OK == 'yes'
+        run: |
+          {
+            echo
+            echo "--- adb install-multiple (base + arm64/en/hdpi splits) ---"
+            ADB="$ANDROID_HOME/platform-tools/adb"
+            set +e
+            "$ADB" -s "$SERIAL" install-multiple -r \
+              work/xapk_extracted/com.Level5.YWP.apk \
+              work/xapk_extracted/config.arm64_v8a.apk \
+              work/xapk_extracted/config.en.apk \
+              work/xapk_extracted/config.hdpi.apk 2>&1
+            INSTALL_RC=$?
+            set -e
+            echo "install-multiple exit: $INSTALL_RC"
+            if [ "$INSTALL_RC" = "0" ] && "$ADB" -s "$SERIAL" shell pm list packages | grep -q "com.Level5.YWP"; then
+              echo "INSTALL_OK=yes"
+              echo "INSTALL_OK=yes" >> "$GITHUB_ENV"
+            else
+              echo "INSTALL_OK=no"
+              echo "INSTALL_OK=no" >> "$GITHUB_ENV"
+            fi
+            "$ADB" -s "$SERIAL" shell pm list packages | grep -i level5 || echo "package not listed"
+            "$ADB" -s "$SERIAL" shell dumpsys package com.Level5.YWP 2>/dev/null \
+              | grep -E "primaryCpuAbi|secondaryCpuAbi|versionName|codePath" | head -6 || true
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Launch app, watch process, screenshots, logcat
+        if: env.INSTALL_OK == 'yes'
+        run: |
+          {
+            echo
+            echo "--- launch app ---"
+            ADB="$ANDROID_HOME/platform-tools/adb"
+            set +e
+            # logcat を起動前から丸ごと取る（AppGuard/翻訳層の失敗証拠用）
+            "$ADB" -s "$SERIAL" logcat -c
+            nohup "$ADB" -s "$SERIAL" logcat -v time > results/logcat.txt 2>&1 &
+            echo "logcat pid: $!"
+            "$ADB" -s "$SERIAL" shell am start -n com.Level5.YWP/com.example.sgf.MainActivity 2>&1
+            if ! "$ADB" -s "$SERIAL" shell pidof com.Level5.YWP >/dev/null 2>&1; then
+              sleep 5
+              echo "pidof empty right after am start; trying monkey fallback"
+              "$ADB" -s "$SERIAL" shell monkey -p com.Level5.YWP -c android.intent.category.LAUNCHER 1 2>&1 | tail -2
+            fi
+            for WAIT in 30 90 180; do
+              case "$WAIT" in
+                30) sleep 30 ;;
+                90) sleep 60 ;;
+                180) sleep 90 ;;
+              esac
+              PID="$("$ADB" -s "$SERIAL" shell pidof com.Level5.YWP 2>/dev/null | tr -d '\r')"
+              echo "t=${WAIT}s pidof: ${PID:-<not running>}"
+              "$ADB" -s "$SERIAL" shell screencap -p "/sdcard/shot_${WAIT}s.png"
+              "$ADB" -s "$SERIAL" pull "/sdcard/shot_${WAIT}s.png" "results/shot_${WAIT}s.png"
+              "$ADB" -s "$SERIAL" shell dumpsys activity activities 2>/dev/null \
+                | grep -E "ResumedActivity|topResumedActivity" | head -3
+            done
+            PID="$("$ADB" -s "$SERIAL" shell pidof com.Level5.YWP 2>/dev/null | tr -d '\r')"
+            if [ -n "$PID" ]; then
+              echo "APP_RUNNING=yes (pid $PID)"
+              echo "APP_RUNNING=yes" >> "$GITHUB_ENV"
+            else
+              echo "APP_RUNNING=no"
+              echo "APP_RUNNING=no" >> "$GITHUB_ENV"
+            fi
+            echo
+            echo "--- ps (app processes) ---"
+            "$ADB" -s "$SERIAL" shell ps -A 2>/dev/null | grep -i level5 || echo "no level5 process in ps"
+            echo
+            echo "--- network snapshot (best effort) ---"
+            "$ADB" -s "$SERIAL" root >/dev/null 2>&1
+            sleep 2
+            "$ADB" -s "$SERIAL" wait-for-device
+            "$ADB" -s "$SERIAL" shell ss -tnp 2>/dev/null | head -30 || echo "ss failed"
+            "$ADB" -s "$SERIAL" shell ss -tn 2>/dev/null | head -30 || true
+            set -e
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Extract host hints from logcat
+        if: always()
+        run: |
+          {
+            echo
+            echo "--- host hints in logcat (best effort) ---"
+            if [ -f results/logcat.txt ]; then
+              echo "[urls/domains in logcat]"
+              grep -oiE 'https?://[a-zA-Z0-9._-]+' results/logcat.txt | sort -u | head -40 || true
+              grep -oiE '[a-zA-Z0-9_-]+\.(jp|com|net|io|org)(/[^ ]*)?' results/logcat.txt | sort -u | head -40 || true
+              echo "[crash / fatal lines]"
+              grep -nE 'FATAL EXCEPTION|Fatal signal|SIGSEGV|SIGABRT|appguard|AppGuard|native bridge|ndk_translation|houdini' results/logcat.txt | head -40 || true
+            else
+              echo "no logcat.txt (launch step not reached)"
+            fi
+          } 2>&1 | tee -a "$RESULT" || true
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            echo
+            echo "=== SUMMARY (x86) ==="
+            grep -E "KVM_ACCESS=|BOOT_COMPLETED=|INSTALL_OK=|APP_RUNNING=" "$RESULT" || echo "markers missing (earlier step failed)"
+            echo "判定:"
+            echo "  KVM/BOOT/INSTALL/APP_RUNNING すべて yes -> x86+翻訳経路は成立"
+            echo "  KVM_ACCESS が yes でない -> x86 ランナーでも KVM 不可（想定外。要ログ確認）"
+            echo "  INSTALL_OK=no -> ABI 不一致など。結果ファイルの install 出力を確認"
+            echo "  APP_RUNNING=no -> AppGuard/翻訳層で終了した可能性。logcat とスクショで切り分け"
+          } 2>&1 | tee -a "$RESULT"
+          cp emulator.log results/emulator.log 2>/dev/null || true
+          ls -lh results/ || true
+
+      - name: Stop emulator
+        if: always()
+        run: |
+          "$ANDROID_HOME/platform-tools/adb" -s "$SERIAL" emu kill || true
+          pkill -f "logcat" || true
+
+      - name: Upload probe result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-x86-result
+          path: results/
+          if-no-files-found: warn
+          retention-days: 14
