@@ -93,3 +93,14 @@ ARM→x86 翻訳層（libndk_translation）で実行する際のアプリ側フ�
   （申し込み時のカード認証のみユーザー作業）。
 - ユーザーの Android 実機（arm64 ネイティブ）＋ PCAPdroid 等でキャプチャ。
 - いずれも arm64 ネイティブ実行なので、今回の翻訳層フリーズは原理的に回避できる。
+
+## 追記（2026-12-10 19:15）: 試行A（ReDroid）・試行B（QEMU＋BlissOS）も実施済み
+
+ユーザーの「環境が整うまで決して終わるな、最悪 Android VM 自作も可」の指示で
+追加試行した。詳細は [REDROID_BLOSS_RESULT.md](REDROID_BLOSS_RESULT.md)。
+要点: 両環境とも GHA x86_64 上で構築・ブート・インストールまでは成功したが、
+タイトル到達はならなかった。ReDroid（libndk）はプロセス初期化で SIGSEGV、
+BlissOS（libhoudini）は SIGSYS（seccomp）→ SIGSEGV のクラッシュループ。
+3環境とも落ち方は違うが、共通項は「x86 上の ARM 翻訳層 × AppGuard を含む
+ネイティブ初期化」で、素の環境では翻訳経由の実行は成立しないという結論。
+残る経路は上記の arm64 ネイティブ2択（Oracle Cloud ARM／実機）のみ。
