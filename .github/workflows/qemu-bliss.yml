@@ -31,6 +31,7 @@ env:
   SERIAL: 127.0.0.1:5555
   ISO_NAME: Bliss-v15.9.2-x86_64-OFFICIAL-gapps-20241012.iso
   ISO_URL: https://sourceforge.net/projects/blissos-x86/files/Official/BlissOS15/Gapps/Generic/Bliss-v15.9.2-x86_64-OFFICIAL-gapps-20241012.iso/download
+  SHA_URL: https://sourceforge.net/projects/blissos-x86/files/Official/BlissOS15/Gapps/Generic/Bliss-v15.9.2-x86_64-OFFICIAL-gapps-20241012.iso.sha256/download
 
 jobs:
   bliss:
@@ -65,8 +66,9 @@ jobs:
           {
             echo "--- BlissOS ISO download ---"
             echo "ISO_URL=$ISO_URL"
+            echo "SHA_URL=$SHA_URL"
             cd work/bliss
-            curl -sL -o "$ISO_NAME.sha256" "$ISO_URL.sha256"
+            curl -sL -o "$ISO_NAME.sha256" "$SHA_URL"
             echo "official sha256 file: $(cat "$ISO_NAME.sha256")"
             curl -L --retry 3 -o "$ISO_NAME" "$ISO_URL"
             ls -lh "$ISO_NAME"
