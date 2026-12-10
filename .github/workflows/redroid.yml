@@ -76,6 +76,18 @@ jobs:
               || echo "modprobe ashmem_linux: FAILED (memfd を使うので必須ではない)"
             echo "[after] lsmod:"; lsmod | grep -iE 'binder|ashmem' || echo "  (none)"
             echo "[after] /dev/binder*:"; ls -l /dev/binder* 2>&1 || true
+            if [ ! -e /dev/binder ]; then
+              echo "[binderfs fallback] /dev/binder が無いので binderfs をマウントして nodes を用意する"
+              sudo mkdir -p /dev/binderfs
+              sudo mount -t binder binder /dev/binderfs 2>&1 || echo "mount binderfs: FAILED"
+              ls -l /dev/binderfs/ 2>&1 || true
+              for d in binder hwbinder vndbinder; do
+                if [ -e "/dev/binderfs/$d" ] && [ ! -e "/dev/$d" ]; then
+                  sudo ln -s "/dev/binderfs/$d" "/dev/$d" || true
+                fi
+              done
+              ls -l /dev/binder* 2>&1 || true
+            fi
             if lsmod | grep -q binder_linux || [ -e /dev/binder ]; then
               echo "BINDER_OK=yes"; echo "BINDER_OK=yes" >> "$GITHUB_ENV"
             else
@@ -91,6 +103,9 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq lzip android-tools-adb >/dev/null
             adb version | head -1
+            # redroid.py の依存（tqdm 等）。初回 run 48508250435 で ModuleNotFoundError: tqdm を確認
+            python3 -m pip install --user -q tqdm requests 2>&1 | tail -2 || pip3 install --user -q tqdm requests
+            python3 -c "import tqdm; print('tqdm OK', tqdm.__version__)"
           } 2>&1 | tee -a "$RESULT"
 
       - name: Build ReDroid image with libndk (redroid-script)
