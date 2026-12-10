@@ -97,6 +97,11 @@ jobs:
       - name: Set up Android SDK
         if: env.KVM_OK == 'yes'
         uses: android-actions/setup-android@v3
+        with:
+          # 既定の packages には廃止された legacy 'tools' が含まれ、
+          # 現在の SDK リポジトリでは "Failed to find package 'tools'" で落ちる
+          # （run 48498436566 で実測）。platform-tools のみに絞る。
+          packages: platform-tools
 
       - name: Install emulator and x86_64 system image
         if: env.KVM_OK == 'yes'
