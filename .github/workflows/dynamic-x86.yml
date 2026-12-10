@@ -18,6 +18,15 @@ name: dynamic-x86-capture
 
 on:
   workflow_dispatch:
+    inputs:
+      api_level:
+        description: "Android API level (system image)"
+        type: choice
+        options:
+          - "34"
+          - "33"
+          - "35"
+        default: "34"
 
 permissions:
   contents: read
@@ -26,8 +35,7 @@ env:
   AVD_NAME: puni_x86
   EMU_PORT: "5554"
   SERIAL: emulator-5554
-  API_LEVEL: "34"
-  SYS_IMG: system-images;android-34;google_apis;x86_64
+  API_LEVEL: ${{ inputs.api_level }}
   RESULT: results/probe-x86-result.txt
 
 jobs:
@@ -80,17 +88,20 @@ jobs:
       - name: Install emulator and x86_64 system image
         if: env.KVM_OK == 'yes'
         run: |
+          SYS_IMG="system-images;android-${API_LEVEL};google_apis;x86_64"
+          echo "installing: $SYS_IMG"
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager --install \
             "platform-tools" \
             "emulator" \
             "platforms;android-${API_LEVEL}" \
-            "${SYS_IMG}"
+            "$SYS_IMG"
           "$ANDROID_HOME/emulator/emulator" -version | head -2
 
       - name: Create AVD
         if: env.KVM_OK == 'yes'
         run: |
+          SYS_IMG="system-images;android-${API_LEVEL};google_apis;x86_64"
           echo no | avdmanager create avd \
             --name "$AVD_NAME" \
             --package "$SYS_IMG" \
