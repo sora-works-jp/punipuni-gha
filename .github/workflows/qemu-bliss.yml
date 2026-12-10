@@ -158,7 +158,9 @@ jobs:
                 -device virtio-vga -display vnc=:0 \
                 -serial file:serial.log \
                 -monitor unix:mon.sock,server,nowait \
-                -no-reboot &
+                -no-reboot > qemu.log 2>&1 < /dev/null &
+              # ↑ stdout をファイルに逃がすこと。boot_attempt は $(...) で出力を捕捉しており、
+              #   QEMU が pipe を握り続けると関数が永遠に返らない（run 48512013266 で実証・手動 cancel）
               echo $! > qemu.pid
               echo "qemu pid: $(cat qemu.pid)"
               local ok="no"
@@ -167,14 +169,14 @@ jobs:
                   echo "qemu died during boot ($tag)"
                   break
                 fi
-                adb connect "$SERIAL" >/dev/null 2>&1 || true
+                timeout 10 adb connect "$SERIAL" >/dev/null 2>&1 || true
                 VAL="$(timeout 10 adb -s "$SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
                 echo "[$tag] poll $i: sys.boot_completed=$VAL"
                 if [ "$VAL" = "1" ]; then ok="yes"; break; fi
                 sleep 10
               done
               echo "screendump ($tag)"
-              echo "screendump $PWD/shot_${tag}.ppm" | socat - UNIX-CONNECT:mon.sock || true
+              echo "screendump $PWD/shot_${tag}.ppm" | timeout 15 socat - UNIX-CONNECT:mon.sock || true
               convert "shot_${tag}.ppm" "../../results/boot_${tag}.png" 2>/dev/null || true
               tail -30 serial.log || true
               echo "$ok"
