@@ -37,10 +37,17 @@ jobs:
       - name: Init result file
         run: |
           mkdir -p results
+          # AVD の置き場所を明示する。cmdline-tools 16 の avdmanager は既定で
+          # $HOME/.config/.android/avd に作るが、emulator はそこを探さず
+          # "Unknown AVD name" で即死する（run 48498621789 で実測）。
+          # ANDROID_AVD_HOME を $HOME/.android/avd に固定して両者を一致させる。
+          echo "ANDROID_AVD_HOME=$HOME/.android/avd" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.android/avd"
           {
             echo "=== punipuni GHA probe (x86_64 runner) ==="
             echo "date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "runner: ${RUNNER_NAME:-unknown} / ${RUNNER_OS:-} / ${RUNNER_ARCH:-}"
+            echo "ANDROID_AVD_HOME=$HOME/.android/avd"
           } | tee "$RESULT"
 
       - name: Host and architecture
@@ -153,21 +160,36 @@ jobs:
 
       - name: Boot emulator (KVM) and wait for boot_completed
         if: env.KVM_OK == 'yes'
+        timeout-minutes: 20
         run: |
           {
             echo
             echo "--- emulator boot (KVM, timeout 600s) ---"
             EMU="$ANDROID_HOME/emulator/emulator"
+            ADB="$ANDROID_HOME/platform-tools/adb"
+            echo "--- accel-check ---"
+            "$EMU" -accel-check || true
+            echo "--- list-avds ---"
+            "$EMU" -list-avds || true
+            ls -la "$ANDROID_AVD_HOME" || true
             nohup "$EMU" -avd "$AVD_NAME" -port "$EMU_PORT" \
               -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim \
               -no-snapshot -no-metrics -memory 3072 -cores 4 \
               -accel on \
               > emulator.log 2>&1 &
-            echo "emulator pid: $!"
-            "$ANDROID_HOME/platform-tools/adb" wait-for-device || true
+            EMU_PID=$!
+            echo "emulator pid: $EMU_PID"
+            # wait-for-device は無期限にブロックしうるので timeout を付ける
+            # （run 48498621789: emulator 即死後に wait-for-device が固まった）
+            timeout 180 "$ADB" wait-for-device || echo "wait-for-device: timeout/failed"
             BOOT_OK="no"
             for i in $(seq 1 60); do
-              VAL="$("$ANDROID_HOME/platform-tools/adb" -s "$SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+              if ! kill -0 "$EMU_PID" 2>/dev/null; then
+                echo "emulator process died during boot; emulator.log tail:"
+                tail -30 emulator.log || true
+                break
+              fi
+              VAL="$(timeout 15 "$ADB" -s "$SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
               echo "poll $i: sys.boot_completed=$VAL"
               if [ "$VAL" = "1" ]; then BOOT_OK="yes"; break; fi
               sleep 10
@@ -259,7 +281,7 @@ jobs:
             echo "--- network snapshot (best effort) ---"
             "$ADB" -s "$SERIAL" root >/dev/null 2>&1
             sleep 2
-            "$ADB" -s "$SERIAL" wait-for-device
+            timeout 60 "$ADB" -s "$SERIAL" wait-for-device || echo "wait-for-device after root: timeout"
             "$ADB" -s "$SERIAL" shell ss -tnp 2>/dev/null | head -30 || echo "ss failed"
             "$ADB" -s "$SERIAL" shell ss -tn 2>/dev/null | head -30 || true
             set -e
