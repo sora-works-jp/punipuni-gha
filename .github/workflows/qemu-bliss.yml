@@ -135,6 +135,29 @@ jobs:
         run: |
           bash scripts/download_xapk.sh work/punipuni_4.179.0.xapk 2>&1 | tee -a "$RESULT"
 
+      - name: Inspect ISO boot config (grub.cfg / initrd init) for ground truth
+        if: env.EXTRACT_OK == 'yes'
+        run: |
+          {
+            echo "--- grub.cfg from ISO (Bliss 純正のブート引数が正解のはず) ---"
+            cd work/bliss
+            for p in /boot/grub/grub.cfg /efi/boot/grub.cfg /EFI/BOOT/grub.cfg /boot/grub2/grub.cfg; do
+              if xorriso -osirrox on -indev "$ISO_NAME" -extract "$p" grub_found.cfg 2>/dev/null; then
+                echo "found: $p"
+                cp grub_found.cfg grub.cfg
+                break
+              fi
+            done
+            cat grub.cfg 2>/dev/null || echo "grub.cfg not found in expected paths"
+            echo
+            echo "--- initrd init script: SRC/DATA/detect logic ---"
+            mkdir -p initrd_x && cd initrd_x
+            (zcat ../ext/initrd.img 2>/dev/null || cat ../ext/initrd.img) | cpio -idm --quiet 2>/dev/null || true
+            ls
+            grep -nE 'SRC|DATA=|Detecting|system\.sfs' init 2>/dev/null | head -40 || echo "no init script matched"
+            cd ..
+          } 2>&1 | tee -a "$RESULT"
+
       - name: Boot BlissOS in QEMU and wait for adb
         if: env.EXTRACT_OK == 'yes'
         timeout-minutes: 40
@@ -142,6 +165,14 @@ jobs:
           {
             echo "--- QEMU boot attempts ---"
             cd work/bliss
+            # grub.cfg の Live エントリの linux 行を正解として使い、DATA だけ差し替える。
+            # （run 48518759793: 自作 cmdline の SRC=/dev/vda は init のデバイス検出に
+            #   ヒットせず "Detecting Android-x86..." のまま停止した）
+            GRUB_LINE="$(grep -m1 -E '^[[:space:]]*linux[[:space:]]' grub.cfg 2>/dev/null | sed -E 's/^[[:space:]]*linux[[:space:]]+[^[:space:]]+[[:space:]]+//')"
+            echo "grub linux args (base): $GRUB_LINE"
+            BASE_ARGS="$(echo "$GRUB_LINE" | sed -E 's/(^| )DATA=[^ ]*/\1DATA=\/dev\/vdb/')"
+            if ! echo "$BASE_ARGS" | grep -q 'DATA='; then BASE_ARGS="$BASE_ARGS DATA=/dev/vdb"; fi
+            echo "BASE_ARGS=$BASE_ARGS" >> "$GITHUB_ENV"
             boot_attempt() {
               local tag="$1"; local extra="$2"
               echo "=== boot attempt: $tag (extra: $extra) ==="
@@ -149,7 +180,7 @@ jobs:
               qemu-system-x86_64 \
                 -enable-kvm -M q35 -cpu host -m 6144 -smp 4 \
                 -kernel ext/kernel -initrd ext/initrd.img \
-                -append "root=/dev/ram0 SRC=/dev/vda DATA=/dev/vdb androidboot.selinux=permissive androidboot.hardware=android_x86_64 HWC=drm_minigbm GRALLOC=minigbm FORCE_USE_ADB_CLIENT_MODE=2 console=ttyS0 $extra" \
+                -append "$BASE_ARGS FORCE_USE_ADB_CLIENT_MODE=2 console=ttyS0 $extra" \
                 -drive file=src.img,if=virtio,format=raw \
                 -drive file=data.img,if=virtio,format=raw \
                 -cdrom "$ISO_NAME" \
@@ -179,6 +210,7 @@ jobs:
               echo "screendump $PWD/shot_${tag}.ppm" | timeout 15 socat - UNIX-CONNECT:mon.sock || true
               convert "shot_${tag}.ppm" "../../results/boot_${tag}.png" 2>/dev/null || true
               tail -30 serial.log || true
+              echo
               echo "$ok"
             }
             BOOT_OK="$(boot_attempt attempt1 "" | tail -1)"
