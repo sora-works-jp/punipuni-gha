@@ -1,0 +1,306 @@
+# 試行B: QEMU + BlissOS 15 の自作VM on GHA x86_64（KVM、libhoudini翻訳）
+#
+# 背景: エミュレータ経路では libndk_translation 環境でアプリが凍結した。
+# BlissOS 15（Android 12）は翻訳層が Intel libhoudini で、ndk とは別実装。
+# さらに QEMU 素通しの VM は Google エミュレータとも異なるため、
+# 「翻訳層の実装差」と「仮想化基盤の差」の両方を切り分ける試行になる。
+#
+# 方式:
+#   - BlissOS 15.9.2 gapps ISO（SourceForge 公式、.sha256 照合つき）を取得
+#   - ISO から kernel / initrd.img / system.sfs を抽出し、QEMU の -kernel/-initrd
+#     ダイレクトブート（GRUB を介さない）。system.sfs は ext4 の SRC ディスクに、
+#     /data は別 ext4 ディスクに置く
+#   - Bliss の BASS パラメータ FORCE_USE_ADB_CLIENT_MODE=2（USB+TCP insecure ADB）で
+#     ヘッドレスでも adb を有効化する
+#   - グラフィクスが成立しない場合に備え、試行2では nomodeset のソフト描画に切替
+#   - シリアルログを常時記録し、adb が来なくてもブートの証拠を残す
+#
+# AppGuard の回避工作はしない。素の環境でどこまで進むかを測る。
+#
+# 実行: Actions タブ → "qemu-bliss" → Run workflow (workflow_dispatch)
+name: qemu-bliss
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RESULT: results/bliss-result.txt
+  SERIAL: 127.0.0.1:5555
+  ISO_NAME: Bliss-v15.9.2-x86_64-OFFICIAL-gapps-20241012.iso
+  ISO_URL: https://sourceforge.net/projects/blissos-x86/files/Official/BlissOS15/Gapps/Generic/Bliss-v15.9.2-x86_64-OFFICIAL-gapps-20241012.iso/download
+
+jobs:
+  bliss:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Init result file
+        run: |
+          mkdir -p results work/bliss
+          {
+            echo "=== punipuni GHA trial B: QEMU + BlissOS 15 ==="
+            echo "date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner: ${RUNNER_NAME:-unknown} / ${RUNNER_OS:-} / ${RUNNER_ARCH:-}"
+            uname -a
+            ls -l /dev/kvm || echo "/dev/kvm missing"
+          } | tee "$RESULT"
+
+      - name: Install host deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils xorriso \
+            imagemagick socat android-tools-adb >/dev/null
+          qemu-system-x86_64 --version | head -1
+          adb version | head -1
+
+      - name: Download BlissOS ISO and verify sha256
+        timeout-minutes: 30
+        run: |
+          {
+            echo "--- BlissOS ISO download ---"
+            echo "ISO_URL=$ISO_URL"
+            cd work/bliss
+            curl -sL -o "$ISO_NAME.sha256" "$ISO_URL.sha256"
+            echo "official sha256 file: $(cat "$ISO_NAME.sha256")"
+            curl -L --retry 3 -o "$ISO_NAME" "$ISO_URL"
+            ls -lh "$ISO_NAME"
+            echo "computed sha256: $(sha256sum "$ISO_NAME" | awk '{print $1}')"
+            OFFICIAL="$(awk '{print $1}' "$ISO_NAME.sha256")"
+            ACTUAL="$(sha256sum "$ISO_NAME" | awk '{print $1}')"
+            if [ "$OFFICIAL" = "$ACTUAL" ]; then
+              echo "ISO_SHA256_OK=yes"; echo "ISO_SHA256_OK=yes" >> "$GITHUB_ENV"
+            else
+              echo "ISO_SHA256_OK=no (official=$OFFICIAL actual=$ACTUAL)"
+              echo "ISO_SHA256_OK=no" >> "$GITHUB_ENV"
+            fi
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Extract kernel/initrd/system.sfs and build disks
+        if: env.ISO_SHA256_OK == 'yes'
+        run: |
+          {
+            echo "--- ISO contents ---"
+            cd work/bliss
+            xorriso -osirrox on -indev "$ISO_NAME" -extract / iso_list_tmp 2>/dev/null || true
+            ls iso_list_tmp/ || true
+            mkdir -p ext
+            for f in kernel initrd.img system.sfs; do
+              xorriso -osirrox on -indev "$ISO_NAME" -extract "/$f" "ext/$f" 2>/dev/null \
+                || xorriso -osirrox on -indev "$ISO_NAME" -extract "/${f^^}" "ext/$f" 2>/dev/null \
+                || echo "extract $f: FAILED"
+            done
+            ls -lh ext/
+            rm -rf iso_list_tmp
+            echo "--- build SRC disk (ext4, system.sfs at root) ---"
+            mkdir -p staging && cp ext/system.sfs staging/
+            truncate -s 5G src.img
+            mkfs.ext4 -q -F -d staging src.img
+            echo "--- build DATA disk (ext4, 12G) ---"
+            truncate -s 12G data.img
+            mkfs.ext4 -q -F data.img
+            ls -lh src.img data.img
+            if [ -s ext/kernel ] && [ -s ext/initrd.img ] && [ -s ext/system.sfs ]; then
+              echo "EXTRACT_OK=yes"; echo "EXTRACT_OK=yes" >> "$GITHUB_ENV"
+            else
+              echo "EXTRACT_OK=no"; echo "EXTRACT_OK=no" >> "$GITHUB_ENV"
+            fi
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Download Punipuni XAPK (from Release)
+        if: env.EXTRACT_OK == 'yes'
+        env:
+          XAPK_SOURCE: release
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash scripts/download_xapk.sh work/punipuni_4.179.0.xapk 2>&1 | tee -a "$RESULT"
+
+      - name: Boot BlissOS in QEMU and wait for adb
+        if: env.EXTRACT_OK == 'yes'
+        timeout-minutes: 40
+        run: |
+          {
+            echo "--- QEMU boot attempts ---"
+            cd work/bliss
+            boot_attempt() {
+              local tag="$1"; local extra="$2"
+              echo "=== boot attempt: $tag (extra: $extra) ==="
+              rm -f serial.log mon.sock
+              qemu-system-x86_64 \
+                -enable-kvm -M q35 -cpu host -m 6144 -smp 4 \
+                -kernel ext/kernel -initrd ext/initrd.img \
+                -append "root=/dev/ram0 SRC=/dev/vda DATA=/dev/vdb androidboot.selinux=permissive androidboot.hardware=android_x86_64 HWC=drm_minigbm GRALLOC=minigbm FORCE_USE_ADB_CLIENT_MODE=2 console=ttyS0 $extra" \
+                -drive file=src.img,if=virtio,format=raw \
+                -drive file=data.img,if=virtio,format=raw \
+                -cdrom "$ISO_NAME" \
+                -netdev user,id=net0,hostfwd=tcp::5555-:5555 \
+                -device virtio-net-pci,netdev=net0 \
+                -device virtio-vga -display vnc=:0 \
+                -serial file:serial.log \
+                -monitor unix:mon.sock,server,nowait \
+                -no-reboot &
+              echo $! > qemu.pid
+              echo "qemu pid: $(cat qemu.pid)"
+              local ok="no"
+              for i in $(seq 1 36); do
+                if ! kill -0 "$(cat qemu.pid)" 2>/dev/null; then
+                  echo "qemu died during boot ($tag)"
+                  break
+                fi
+                adb connect "$SERIAL" >/dev/null 2>&1 || true
+                VAL="$(timeout 10 adb -s "$SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+                echo "[$tag] poll $i: sys.boot_completed=$VAL"
+                if [ "$VAL" = "1" ]; then ok="yes"; break; fi
+                sleep 10
+              done
+              echo "screendump ($tag)"
+              echo "screendump $PWD/shot_${tag}.ppm" | socat - UNIX-CONNECT:mon.sock || true
+              convert "shot_${tag}.ppm" "../../results/boot_${tag}.png" 2>/dev/null || true
+              tail -30 serial.log || true
+              echo "$ok"
+            }
+            BOOT_OK="$(boot_attempt attempt1 "" | tail -1)"
+            if [ "$BOOT_OK" != "yes" ]; then
+              echo "attempt1 failed; stopping qemu and retrying with software rendering"
+              kill "$(cat qemu.pid)" 2>/dev/null || true
+              sleep 5
+              BOOT_OK="$(boot_attempt attempt2 'nomodeset HWACCEL=0' | tail -1)"
+              if [ "$BOOT_OK" != "yes" ]; then
+                kill "$(cat qemu.pid)" 2>/dev/null || true
+              fi
+            fi
+            echo "BOOT_COMPLETED=$BOOT_OK"
+            echo "BOOT_OK=$BOOT_OK" >> "$GITHUB_ENV"
+            cp serial.log ../../results/serial.log 2>/dev/null || true
+            if [ "$BOOT_OK" = "yes" ]; then
+              echo "release: $(adb -s "$SERIAL" shell getprop ro.build.version.release | tr -d '\r')"
+              echo "abilist: $(adb -s "$SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\r')"
+              echo "native.bridge: $(adb -s "$SERIAL" shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')"
+            fi
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Install Punipuni (install-multiple)
+        if: env.BOOT_OK == 'yes'
+        run: |
+          {
+            echo "--- adb install-multiple ---"
+            set +e
+            timeout 900 adb -s "$SERIAL" install-multiple -r \
+              work/xapk_extracted/com.Level5.YWP.apk \
+              work/xapk_extracted/config.arm64_v8a.apk \
+              work/xapk_extracted/config.en.apk \
+              work/xapk_extracted/config.hdpi.apk 2>&1
+            RC=$?
+            set -e
+            echo "install-multiple exit: $RC"
+            if [ "$RC" = "0" ]; then
+              echo "INSTALL_OK=yes"; echo "INSTALL_OK=yes" >> "$GITHUB_ENV"
+            else
+              echo "INSTALL_OK=no"; echo "INSTALL_OK=no" >> "$GITHUB_ENV"
+            fi
+            adb -s "$SERIAL" shell dumpsys package com.Level5.YWP 2>/dev/null \
+              | grep -E "primaryCpuAbi|secondaryCpuAbi|versionName" | head -4 || true
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Launch app and observe 300s
+        if: env.INSTALL_OK == 'yes'
+        timeout-minutes: 20
+        run: |
+          {
+            echo "--- launch + observation (300s) ---"
+            set +e
+            adb -s "$SERIAL" logcat -c
+            nohup adb -s "$SERIAL" logcat -v time > results/logcat.txt 2>&1 &
+            adb -s "$SERIAL" shell am start -n com.Level5.YWP/com.example.sgf.MainActivity 2>&1
+            sleep 10
+            if ! adb -s "$SERIAL" shell pidof com.Level5.YWP >/dev/null 2>&1; then
+              echo "no process after am start; monkey fallback"
+              adb -s "$SERIAL" shell monkey -p com.Level5.YWP -c android.intent.category.LAUNCHER 1 2>&1 | tail -1
+              sleep 5
+            fi
+            PREV_MD5=""; CHANGED="no"; ALIVE_180="no"
+            ELAPSED=0
+            while [ "$ELAPSED" -lt 300 ]; do
+              sleep 30
+              ELAPSED=$((ELAPSED + 30))
+              PID="$(adb -s "$SERIAL" shell pidof com.Level5.YWP 2>/dev/null | tr -d '\r')"
+              if [ -z "$PID" ]; then
+                echo "t=${ELAPSED}s: process NOT running"
+                continue
+              fi
+              if [ "$ELAPSED" -ge 180 ]; then ALIVE_180="yes"; fi
+              if [ $((ELAPSED % 60)) -eq 0 ]; then
+                adb -s "$SERIAL" exec-out screencap -p > "results/obs_${ELAPSED}s.png" 2>/dev/null
+                MD5="$(md5sum "results/obs_${ELAPSED}s.png" 2>/dev/null | awk '{print $1}')"
+                SZ="$(stat -c%s "results/obs_${ELAPSED}s.png" 2>/dev/null)"
+                echo "t=${ELAPSED}s pid=$PID screenshot md5=$MD5 size=$SZ"
+                if [ -n "$PREV_MD5" ] && [ "$MD5" != "$PREV_MD5" ]; then CHANGED="yes"; fi
+                PREV_MD5="$MD5"
+                echo "t=${ELAPSED}s top: $(adb -s "$SERIAL" shell dumpsys activity activities 2>/dev/null | grep -m1 topResumedActivity | tr -d '\r')"
+                echo "t=${ELAPSED}s app sockets:"
+                adb -s "$SERIAL" shell "ss -tnp 2>/dev/null | grep -i level5" || echo "  (none visible)"
+              else
+                echo "t=${ELAPSED}s pid=$PID alive"
+              fi
+            done
+            PID="$(adb -s "$SERIAL" shell pidof com.Level5.YWP 2>/dev/null | tr -d '\r')"
+            if [ -n "$PID" ]; then echo "APP_RUNNING=yes (pid $PID)"; else echo "APP_RUNNING=no"; fi
+            echo "ALIVE_180=$ALIVE_180"
+            echo "SCREEN_CHANGED=$CHANGED"
+            echo
+            echo "--- final network snapshot ---"
+            adb -s "$SERIAL" shell ss -tnp 2>/dev/null | head -30 || true
+            echo
+            echo "--- app process state ---"
+            if [ -n "$PID" ]; then
+              adb -s "$SERIAL" shell "cat /proc/$PID/status | head -8" || true
+            fi
+            set -e
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Extract host hints from logcat
+        if: always()
+        run: |
+          {
+            echo
+            echo "--- host hints in logcat (best effort) ---"
+            if [ -f results/logcat.txt ]; then
+              echo "[urls/domains in logcat]"
+              grep -oiE 'https?://[a-zA-Z0-9._-]+' results/logcat.txt | sort -u | head -40 || true
+              echo "[fatal / ANR / bridge lines]"
+              grep -nE 'FATAL EXCEPTION|Fatal signal|ANR in|native bridge|houdini|do_signal' results/logcat.txt | head -30 || true
+            else
+              echo "no logcat.txt (launch step not reached)"
+            fi
+          } 2>&1 | tee -a "$RESULT" || true
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            echo
+            echo "=== SUMMARY (qemu-bliss) ==="
+            grep -E "ISO_SHA256_OK=|EXTRACT_OK=|BOOT_COMPLETED=|INSTALL_OK=|APP_RUNNING=|ALIVE_180=|SCREEN_CHANGED=" "$RESULT" || echo "markers missing"
+          } 2>&1 | tee -a "$RESULT"
+          ls -lh results/ || true
+
+      - name: Cleanup
+        if: always()
+        run: |
+          kill "$(cat work/bliss/qemu.pid)" 2>/dev/null || true
+          pkill -f qemu-system || true
+          pkill -f logcat || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bliss-result
+          path: results/
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,0 +1,301 @@
+# 試行A: ReDroid on GHA x86_64（binder_linux + Docker + libndk翻訳）
+#
+# 背景: エミュレータ経路（dynamic-x86）では KVM/ブート/インストール/起動/通信まで
+# 成功したが、起動約60秒でアプリ全スレッドが do_signal_stop で凍結しタイトル未到達。
+# 最有力因は libndk_translation × AppGuard のシグナル/ptrace 相互作用（エミュレータ固有の
+# ptrace 経路を含む可能性）。ReDroid は QEMU/エミュレータを介さずホストカーネル上の
+# コンテナとして Android を動かすため、同じ翻訳層でも実行環境が根本的に異なる。
+#
+# 手順:
+#   1. binder_linux モジュールのロード可否を確認（ダメなら即終了し証拠を残す）
+#   2. ayasa520/redroid-script で libndk 入りイメージを自作
+#      （redroid/redroid:12.0.0_64only-ndk、起動プロパティは同 script の README 手順）
+#   3. XAPK を Release (apk-4.179.0) から取得し install-multiple
+#   4. 起動し、成功定義「タイトル到達＋プロセス3分以上生存」を観察で判定
+#
+# AppGuard の回避工作はしない。素の環境でどこまで進むかを測る。
+#
+# 実行: Actions タブ → "redroid-gha" → Run workflow (workflow_dispatch)
+name: redroid-gha
+
+on:
+  workflow_dispatch:
+    inputs:
+      android_version:
+        description: "ReDroid android version for redroid-script"
+        type: choice
+        options:
+          - "12.0.0_64only"
+          - "11.0.0"
+        default: "12.0.0_64only"
+
+permissions:
+  contents: read
+
+env:
+  RESULT: results/redroid-result.txt
+  SERIAL: 127.0.0.1:5555
+  ANDROID_VERSION: ${{ inputs.android_version }}
+
+jobs:
+  redroid:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Init result file
+        run: |
+          mkdir -p results work
+          {
+            echo "=== punipuni GHA trial A: ReDroid ==="
+            echo "date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner: ${RUNNER_NAME:-unknown} / ${RUNNER_OS:-} / ${RUNNER_ARCH:-}"
+            uname -a
+            echo "android_version input: $ANDROID_VERSION"
+          } | tee "$RESULT"
+
+      - name: Check binder_linux module
+        run: |
+          {
+            echo "--- binder_linux probe ---"
+            echo "[before] lsmod | grep binder:"; lsmod | grep -i binder || echo "  (none)"
+            echo "[before] /dev/binder*:"; ls -l /dev/binder* 2>&1 || true
+            echo "[modinfo]"; modinfo binder_linux 2>&1 | head -5 || echo "  modinfo failed"
+            sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" 2>&1 \
+              && echo "modprobe binder_linux (with devices): OK" \
+              || echo "modprobe binder_linux (with devices): FAILED"
+            if ! lsmod | grep -q binder; then
+              sudo modprobe binder_linux 2>&1 \
+                && echo "modprobe binder_linux (plain): OK" \
+                || echo "modprobe binder_linux (plain): FAILED"
+            fi
+            sudo modprobe ashmem_linux 2>&1 \
+              && echo "modprobe ashmem_linux: OK" \
+              || echo "modprobe ashmem_linux: FAILED (memfd を使うので必須ではない)"
+            echo "[after] lsmod:"; lsmod | grep -iE 'binder|ashmem' || echo "  (none)"
+            echo "[after] /dev/binder*:"; ls -l /dev/binder* 2>&1 || true
+            if lsmod | grep -q binder_linux || [ -e /dev/binder ]; then
+              echo "BINDER_OK=yes"; echo "BINDER_OK=yes" >> "$GITHUB_ENV"
+            else
+              echo "BINDER_OK=no"; echo "BINDER_OK=no" >> "$GITHUB_ENV"
+            fi
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Install host deps (docker / lzip / adb)
+        if: env.BINDER_OK == 'yes'
+        run: |
+          {
+            docker --version
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq lzip android-tools-adb >/dev/null
+            adb version | head -1
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Build ReDroid image with libndk (redroid-script)
+        if: env.BINDER_OK == 'yes'
+        timeout-minutes: 60
+        run: |
+          {
+            echo "--- redroid-script build (android=$ANDROID_VERSION, -n libndk) ---"
+            cd work
+            git clone --depth 1 https://github.com/ayasa520/redroid-script.git
+            cd redroid-script
+            python3 redroid.py -a "$ANDROID_VERSION" -n 2>&1 | tail -20
+            echo "--- docker images ---"
+            docker images | grep -i redroid || true
+            IMG="$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -i 'redroid' | grep -i 'ndk' | head -1)"
+            echo "built image: $IMG"
+            echo "REDROID_IMAGE=$IMG" >> "$GITHUB_ENV"
+            if [ -z "$IMG" ]; then echo "IMAGE_BUILD_OK=no"; echo "IMAGE_BUILD_OK=no" >> "$GITHUB_ENV";
+            else echo "IMAGE_BUILD_OK=yes"; echo "IMAGE_BUILD_OK=yes" >> "$GITHUB_ENV"; fi
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Download Punipuni XAPK (from Release)
+        if: env.IMAGE_BUILD_OK == 'yes'
+        env:
+          XAPK_SOURCE: release
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash scripts/download_xapk.sh work/punipuni_4.179.0.xapk 2>&1 | tee -a "$RESULT"
+
+      - name: Run ReDroid container and wait for boot
+        if: env.IMAGE_BUILD_OK == 'yes'
+        timeout-minutes: 20
+        run: |
+          {
+            echo "--- docker run $REDROID_IMAGE ---"
+            mkdir -p work/redroid-data
+            if [ "$ANDROID_VERSION" = "12.0.0_64only" ]; then
+              docker run -itd --rm --privileged --name redroid \
+                -v "$PWD/work/redroid-data:/data" \
+                -p 5555:5555 \
+                "$REDROID_IMAGE" \
+                androidboot.use_memfd=1 \
+                ro.product.cpu.abilist=x86_64,arm64-v8a \
+                ro.product.cpu.abilist64=x86_64,arm64-v8a \
+                ro.dalvik.vm.isa.arm64=x86_64 \
+                ro.enable.native.bridge.exec=1 \
+                ro.dalvik.vm.native.bridge=libndk_translation.so
+            else
+              docker run -itd --rm --privileged --name redroid \
+                -v "$PWD/work/redroid-data:/data" \
+                -p 5555:5555 \
+                "$REDROID_IMAGE" \
+                androidboot.use_memfd=1 \
+                ro.product.cpu.abilist=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi \
+                ro.product.cpu.abilist64=x86_64,arm64-v8a \
+                ro.product.cpu.abilist32=x86,armeabi-v7a,armeabi \
+                ro.dalvik.vm.isa.arm=x86 \
+                ro.dalvik.vm.isa.arm64=x86_64 \
+                ro.enable.native.bridge.exec=1 \
+                ro.vendor.enable.native.bridge.exec=1 \
+                ro.vendor.enable.native.bridge.exec64=1 \
+                ro.dalvik.vm.native.bridge=libndk_translation.so \
+                ro.ndk_translation.version=0.2.3
+            fi
+            docker ps | grep redroid || true
+            echo "--- wait for adb / boot_completed (max 300s) ---"
+            BOOT_OK="no"
+            for i in $(seq 1 30); do
+              if ! docker ps --format '{{.Names}}' | grep -q '^redroid$'; then
+                echo "container died during boot"
+                docker logs redroid 2>&1 | tail -40 || true
+                break
+              fi
+              adb connect "$SERIAL" >/dev/null 2>&1 || true
+              VAL="$(timeout 10 adb -s "$SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+              echo "poll $i: sys.boot_completed=$VAL"
+              if [ "$VAL" = "1" ]; then BOOT_OK="yes"; break; fi
+              sleep 10
+            done
+            echo "BOOT_COMPLETED=$BOOT_OK"
+            echo "BOOT_OK=$BOOT_OK" >> "$GITHUB_ENV"
+            if [ "$BOOT_OK" = "yes" ]; then
+              echo "release: $(adb -s "$SERIAL" shell getprop ro.build.version.release | tr -d '\r')"
+              echo "abilist: $(adb -s "$SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\r')"
+              echo "native.bridge: $(adb -s "$SERIAL" shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')"
+            fi
+            docker logs redroid > results/redroid-container.log 2>&1 || true
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Install Punipuni (install-multiple)
+        if: env.BOOT_OK == 'yes'
+        run: |
+          {
+            echo "--- adb install-multiple ---"
+            set +e
+            timeout 600 adb -s "$SERIAL" install-multiple -r \
+              work/xapk_extracted/com.Level5.YWP.apk \
+              work/xapk_extracted/config.arm64_v8a.apk \
+              work/xapk_extracted/config.en.apk \
+              work/xapk_extracted/config.hdpi.apk 2>&1
+            RC=$?
+            set -e
+            echo "install-multiple exit: $RC"
+            if [ "$RC" = "0" ]; then
+              echo "INSTALL_OK=yes"; echo "INSTALL_OK=yes" >> "$GITHUB_ENV"
+            else
+              echo "INSTALL_OK=no"; echo "INSTALL_OK=no" >> "$GITHUB_ENV"
+            fi
+            adb -s "$SERIAL" shell dumpsys package com.Level5.YWP 2>/dev/null \
+              | grep -E "primaryCpuAbi|secondaryCpuAbi|versionName" | head -4 || true
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Launch app and observe 300s
+        if: env.INSTALL_OK == 'yes'
+        timeout-minutes: 20
+        run: |
+          {
+            echo "--- launch + observation (300s) ---"
+            set +e
+            adb -s "$SERIAL" logcat -c
+            nohup adb -s "$SERIAL" logcat -v time > results/logcat.txt 2>&1 &
+            adb -s "$SERIAL" shell am start -n com.Level5.YWP/com.example.sgf.MainActivity 2>&1
+            sleep 10
+            if ! adb -s "$SERIAL" shell pidof com.Level5.YWP >/dev/null 2>&1; then
+              echo "no process after am start; monkey fallback"
+              adb -s "$SERIAL" shell monkey -p com.Level5.YWP -c android.intent.category.LAUNCHER 1 2>&1 | tail -1
+              sleep 5
+            fi
+            PREV_MD5=""; CHANGED="no"; ALIVE_180="no"
+            ELAPSED=0
+            while [ "$ELAPSED" -lt 300 ]; do
+              sleep 30
+              ELAPSED=$((ELAPSED + 30))
+              PID="$(adb -s "$SERIAL" shell pidof com.Level5.YWP 2>/dev/null | tr -d '\r')"
+              if [ -z "$PID" ]; then
+                echo "t=${ELAPSED}s: process NOT running"
+                continue
+              fi
+              if [ "$ELAPSED" -ge 180 ]; then ALIVE_180="yes"; fi
+              if [ $((ELAPSED % 60)) -eq 0 ]; then
+                adb -s "$SERIAL" exec-out screencap -p > "results/obs_${ELAPSED}s.png" 2>/dev/null
+                MD5="$(md5sum "results/obs_${ELAPSED}s.png" 2>/dev/null | awk '{print $1}')"
+                SZ="$(stat -c%s "results/obs_${ELAPSED}s.png" 2>/dev/null)"
+                echo "t=${ELAPSED}s pid=$PID screenshot md5=$MD5 size=$SZ"
+                if [ -n "$PREV_MD5" ] && [ "$MD5" != "$PREV_MD5" ]; then CHANGED="yes"; fi
+                PREV_MD5="$MD5"
+                echo "t=${ELAPSED}s top: $(adb -s "$SERIAL" shell dumpsys activity activities 2>/dev/null | grep -m1 topResumedActivity | tr -d '\r')"
+                echo "t=${ELAPSED}s app sockets:"
+                adb -s "$SERIAL" shell "ss -tnp 2>/dev/null | grep -i level5" || echo "  (none visible)"
+              else
+                echo "t=${ELAPSED}s pid=$PID alive"
+              fi
+            done
+            PID="$(adb -s "$SERIAL" shell pidof com.Level5.YWP 2>/dev/null | tr -d '\r')"
+            if [ -n "$PID" ]; then echo "APP_RUNNING=yes (pid $PID)"; else echo "APP_RUNNING=no"; fi
+            echo "ALIVE_180=$ALIVE_180"
+            echo "SCREEN_CHANGED=$CHANGED"
+            echo
+            echo "--- final network snapshot (host side, container netns) ---"
+            adb -s "$SERIAL" shell ss -tnp 2>/dev/null | head -30 || true
+            echo
+            echo "--- app process state ---"
+            if [ -n "$PID" ]; then
+              adb -s "$SERIAL" shell "cat /proc/$PID/status | head -8" || true
+            fi
+            set -e
+          } 2>&1 | tee -a "$RESULT"
+
+      - name: Extract host hints from logcat
+        if: always()
+        run: |
+          {
+            echo
+            echo "--- host hints in logcat (best effort) ---"
+            if [ -f results/logcat.txt ]; then
+              echo "[urls/domains in logcat]"
+              grep -oiE 'https?://[a-zA-Z0-9._-]+' results/logcat.txt | sort -u | head -40 || true
+              echo "[fatal / ANR / bridge lines]"
+              grep -nE 'FATAL EXCEPTION|Fatal signal|ANR in|native bridge|ndk_translation|do_signal' results/logcat.txt | head -30 || true
+            else
+              echo "no logcat.txt (launch step not reached)"
+            fi
+          } 2>&1 | tee -a "$RESULT" || true
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            echo
+            echo "=== SUMMARY (redroid) ==="
+            grep -E "BINDER_OK=|IMAGE_BUILD_OK=|BOOT_COMPLETED=|INSTALL_OK=|APP_RUNNING=|ALIVE_180=|SCREEN_CHANGED=" "$RESULT" || echo "markers missing"
+          } 2>&1 | tee -a "$RESULT"
+          ls -lh results/ || true
+
+      - name: Cleanup container
+        if: always()
+        run: |
+          docker rm -f redroid || true
+          pkill -f logcat || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: redroid-result
+          path: results/
+          if-no-files-found: warn
+          retention-days: 14
